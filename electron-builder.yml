@@ -1,30 +1,58 @@
 # Packaging config for the Poyse AI desktop shell. The app loads the deployed
 # web app over the network, so only the Electron shell files need bundling.
 # Built and published by GitHub Actions (.github/workflows/release.yml).
+# Keep in sync with electron-builder.yml in the private product repo.
 appId: ai.poyse.desktop
 productName: Poyse AI
 directories:
   output: release
 files:
   - electron/**/*
+  # The mic-usage helper can't run from inside app.asar — it ships as a loose
+  # binary under Contents/Resources/bin instead (extraResources below).
+  - '!electron/bin/**'
+  - '!electron/helpers/**'
   - package.json
+# electron/bin/micmon — CoreAudio "is any mic in use" helper (macOS), built from
+# electron/helpers/micmon.swift. main.cjs spawns it from process.resourcesPath/bin.
+extraResources:
+  - from: electron/bin
+    to: bin
 publish:
   provider: github
   owner: lucap96
   repo: poyse-desktop
   releaseType: release
+# Register the poyse:// scheme in Info.plist (CFBundleURLTypes) — the desktop
+# OAuth return (poyse://auth?a&r) depends on it.
 protocols:
   - name: Poyse AI
     schemes:
       - poyse
-afterPack: ./afterPack.cjs
 mac:
   target: dmg
   icon: build/icon.icns
   artifactName: Poyse-AI-mac-${arch}.${ext}
   category: public.app-category.productivity
+  # identity "-" = full AD-HOC bundle signature (sealed resources, stable
+  # cdhash). Without it macOS 15+ TCC can't pin the Screen & System Audio
+  # Recording grant to the app and re-prompts on EVERY launch. With it, TCC pins
+  # each grant to the build's cdhash: every new release asks ONCE more. Only a
+  # Developer ID identity (CSC_LINK in CI) survives updates — replace when one
+  # exists.
+  identity: '-'
+  hardenedRuntime: true
+  # Hardened-runtime apps can only touch the mic/camera with these entitlements;
+  # without audio-input, TCC refuses to even prompt and the operator's own
+  # voice is silently never captured.
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.plist
+  extendInfo:
+    NSMicrophoneUsageDescription: Poyse AI transcribes your side of the call from the microphone.
+    NSAudioCaptureUsageDescription: Poyse AI listens to the call audio playing on this Mac to transcribe the other side — no bot joins the call.
+    NSCameraUsageDescription: The camera is only used by a call you open inside Poyse AI.
 win:
-  icon: build/icon.png
+  icon: build/icon.ico
   target:
     - zip
   artifactName: Poyse-AI-win-${arch}.${ext}
