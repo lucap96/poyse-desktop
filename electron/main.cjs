@@ -8,7 +8,7 @@
 // 30+). When the web app calls getDisplayMedia (see SystemAudioSource), we hand
 // it loopback audio directly — no picker, no screen actually used. On macOS this
 // relies on Screen Recording permission (ScreenCaptureKit under the hood).
-const { app, BrowserWindow, session, desktopCapturer, shell, ipcMain, screen, Notification, Tray, Menu, nativeImage, systemPreferences, clipboard } = require('electron')
+const { app, BrowserWindow, session, desktopCapturer, shell, ipcMain, screen, Notification, Tray, Menu, nativeImage, systemPreferences, clipboard, globalShortcut } = require('electron')
 const path = require('path')
 const fs = require('node:fs')
 const { spawn } = require('node:child_process')
@@ -17,6 +17,8 @@ app.setName('Poyse AI')
 // Windows requires an explicit AppUserModelID or Notification() is silently
 // dropped (the "Meeting detected" toast). Must match electron-builder's appId.
 if (process.platform === 'win32') app.setAppUserModelId('ai.poyse.desktop')
+// electron-builder's appId — the identity macOS TCC files our permissions under.
+const BUNDLE_ID = 'ai.poyse.desktop'
 // macOS 14.2+: Chromium (Electron ≥ 39) captures "system audio" through a
 // CoreAudio process tap by default. That is its OWN TCC permission ("System
 // Audio Recording Only", kTCCServiceAudioCapture) on top of the Screen &
@@ -45,8 +47,7 @@ function handleDeepLink(url) {
     if (!access_token || !refresh_token) return
     const tokens = { access_token, refresh_token }
     if (mainWin && !mainWin.isDestroyed()) {
-      mainWin.show()
-      mainWin.focus()
+      showMainWindow()
       mainWin.webContents.send('poyse:auth-tokens', tokens)
     } else {
       pendingAuthTokens = tokens // window not ready yet → flush on load
@@ -61,7 +62,7 @@ if (!app.requestSingleInstanceLock()) {
   app.on('second-instance', (_e, argv) => {
     const link = argv.find((a) => typeof a === 'string' && a.startsWith('poyse://'))
     if (link) handleDeepLink(link)
-    if (mainWin && !mainWin.isDestroyed()) { mainWin.show(); mainWin.focus() }
+    showMainWindow()
   })
 }
 app.on('open-url', (_e, url) => handleDeepLink(url))
@@ -265,6 +266,7 @@ function openDetectPrompt(ctx) {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
     },
   })
   detectWin.setAlwaysOnTop(true, 'screen-saver')
@@ -454,6 +456,7 @@ function openNotice(ctx) {
         preload: path.join(__dirname, 'preload.cjs'),
         contextIsolation: true,
         nodeIntegration: false,
+        sandbox: true,
       },
     })
     noticeWin.setAlwaysOnTop(true, 'screen-saver')
@@ -524,10 +527,23 @@ function startMeetingWatch() {
 }
 
 // --- Tray / menubar + start-at-login -----------------------------------------
+// The ONE way back into the app — the tray icon, every tray menu entry, the
+// Dock icon, a second launch, a deep link. On macOS showing a window is not
+// enough to make it appear:
+//   - Cmd+H / "Hide Poyse AI" hides the whole NSApplication. win.show() on a
+//     hidden app changes nothing visible; only app.show() unhides it.
+//   - A click on the tray or Dock doesn't make us the active app, so a shown
+//     window can end up behind whatever was in front. app.focus({steal}) is
+//     what actually raises it.
+// Missing both is why "hide" used to be a one-way door — even relaunching the
+// app hit the single-instance lock and called show() on a still-hidden app.
 function showMainWindow() {
   if (!mainWin || mainWin.isDestroyed()) createWindow()
+  if (process.platform === 'darwin') { try { app.show() } catch { /* best effort */ } }
+  if (mainWin.isMinimized()) mainWin.restore()
   mainWin.show()
   mainWin.focus()
+  try { app.focus({ steal: true }) } catch { /* best effort */ }
 }
 // getLoginItemSettings() is synchronous and slow on macOS 13+ (SMAppService);
 // the tray menu is rebuilt on every mic/capture tick, so cache the answer.
@@ -623,6 +639,39 @@ const APP_ORIGIN = (() => { try { return new URL(APP_URL).origin } catch { retur
 // IPC handlers only serve our own pages: the preload bridge is injected into
 // whatever a window navigates to, so an in-window third-party page must not
 // be able to drive captures, notices or the main window.
+// Overlay hotkeys. The panel never takes focus from the call (showInactive), so
+// keys pressed "in the overlay" would never arrive mid-conversation. While the
+// panel is up these chords are global; they are released the moment it closes.
+// Modifiers chosen to stay out of the way of the call app and the browser:
+// ⌃⌥ on macOS, Alt+Shift elsewhere (Ctrl+Alt is AltGr on many EU layouts).
+const OVERLAY_KEYS = { K: 'ask', P: 'pin', E: 'why', X: 'dismiss', T: 'translate', H: 'hide', Left: 'prev', Right: 'next' }
+const OVERLAY_MOD = process.platform === 'darwin' ? 'Control+Alt+' : 'Alt+Shift+'
+let overlayKeysOn = false
+
+function registerOverlayKeys() {
+  if (overlayKeysOn) return
+  overlayKeysOn = true
+  for (const [key, action] of Object.entries(OVERLAY_KEYS)) {
+    try {
+      globalShortcut.register(OVERLAY_MOD + key, () => {
+        if (!overlayWin || overlayWin.isDestroyed()) return
+        // Asking means typing: that one action does bring the panel forward.
+        if (action === 'ask') { try { overlayWin.show(); overlayWin.focus() } catch { /* ignore */ } }
+        overlayWin.webContents.send('poyse:overlay-key', action)
+      })
+    } catch { /* chord taken by another app — the in-panel keys still work */ }
+  }
+}
+
+function unregisterOverlayKeys() {
+  if (!overlayKeysOn) return
+  overlayKeysOn = false
+  for (const key of Object.keys(OVERLAY_KEYS)) {
+    try { globalShortcut.unregister(OVERLAY_MOD + key) } catch { /* ignore */ }
+  }
+}
+app.on('will-quit', () => { try { globalShortcut.unregisterAll() } catch { /* ignore */ } })
+
 function fromApp(e) {
   try { return new URL(e.senderFrame.url).origin === APP_ORIGIN } catch { return false }
 }
@@ -637,6 +686,7 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
       // The window lives hidden in the tray most of the time, and Chromium
       // throttles timers in hidden windows — which would stall the calendar
       // sweep that fires the pre-meeting prompt. Keep it running at full rate.
@@ -748,6 +798,7 @@ function openOverlay(meetingId, opts) {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
       backgroundThrottling: false,
     },
   })
@@ -757,7 +808,8 @@ function openOverlay(meetingId, opts) {
   // Float above other apps, including a full-screen meeting window.
   overlayWin.setAlwaysOnTop(true, 'screen-saver')
   overlayWin.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
-  overlayWin.on('closed', () => { overlayWin = null; overlayDisplayId = null })
+  overlayWin.on('closed', () => { overlayWin = null; overlayDisplayId = null; unregisterOverlayKeys() })
+  registerOverlayKeys()
   overlayWin.loadURL(`${APP_URL}/overlay/${meetingId}`)
   // Center on the call's display as soon as it's up (re-centers only if the
   // call later moves to another display).
@@ -803,8 +855,7 @@ function openMeetingInMain(id, discreet) {
   // A different capture is still running in the main window — navigating
   // would kill it. Surface the running one instead of silently replacing it.
   if (captureState.active && captureState.meetingId && captureState.meetingId !== id) {
-    mainWin.show()
-    mainWin.focus()
+    showMainWindow()
     return
   }
   captureStartedAt = Date.now()
@@ -818,9 +869,7 @@ function openMeetingInMain(id, discreet) {
     setTimeout(() => { if (captureStartedAt === stamp && !captureState.active) showMainWindow() }, 25_000)
     return
   }
-  mainWin.show()
-  mainWin.focus()
-  try { app.focus({ steal: true }) } catch { /* best effort */ }
+  showMainWindow()
 }
 ipcMain.handle('app:openMeeting', (e, meetingId, opts) => {
   if (!fromApp(e)) return
@@ -834,9 +883,35 @@ ipcMain.handle('perm:requestScreen', async (e, resumePath) => {
   if (!fromApp(e)) return null
   setResumePath(resumePath)
   if (screenStatus() !== 'granted') {
+    // Triggers the macOS prompt the first time; on later calls TCC answers from
+    // its stored decision without a dialog. Either way this is what puts Poyse
+    // in the Screen & System Audio Recording list, so the "turn it on in
+    // System Settings" instruction becomes possible to follow.
     try { await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 0, height: 0 } }) } catch { /* declined */ }
   }
   return screenPermissionInfo()
+})
+// Last-resort unstick for the ad-hoc-signing trap (see screenPermissionInfo):
+// after a rebuild TCC still lists Poyse — toggled ON — but the grant is pinned
+// to the OLD binary's cdhash, so capture stays denied AND macOS refuses to
+// prompt again because an entry already exists. Dropping the entry restores the
+// first-run behaviour; the decision is cached per-process, so relaunch after.
+ipcMain.handle('perm:resetScreen', async (e, resumePath) => {
+  if (!fromApp(e) || process.platform !== 'darwin') return false
+  const ok = await new Promise((resolve) => {
+    try {
+      const child = spawn('/usr/bin/tccutil', ['reset', 'ScreenCapture', BUNDLE_ID], { stdio: 'ignore' })
+      child.on('error', () => resolve(false))
+      child.on('exit', (code) => resolve(code === 0))
+    } catch { resolve(false) }
+  })
+  if (!ok) return false
+  setResumePath(resumePath)
+  app.isQuitting = true
+  stopMicMonitor()
+  app.relaunch()
+  app.exit(0)
+  return true
 })
 ipcMain.handle('perm:mic', async (e) => {
   if (!fromApp(e)) return null
@@ -907,15 +982,13 @@ ipcMain.handle('app:openPath', (e, p) => {
   if (!mainWin || mainWin.isDestroyed()) createWindow()
   // Never navigate away from a running capture — it lives in this window.
   if (!captureState.active) mainWin.loadURL(`${APP_URL}${s}`)
-  mainWin.show()
-  mainWin.focus()
-  try { app.focus({ steal: true }) } catch { /* best effort */ }
+  showMainWindow()
 })
 ipcMain.on('overlay:close', (e) => { if (fromApp(e) && overlayWin && !overlayWin.isDestroyed()) overlayWin.close() })
 ipcMain.on('app:expand', (e) => {
   if (!fromApp(e)) return
   if (overlayWin && !overlayWin.isDestroyed()) overlayWin.close()
-  if (mainWin && !mainWin.isDestroyed()) { mainWin.show(); mainWin.focus() }
+  showMainWindow()
 })
 
 // Popups from the embedded meeting (SSO, "open in app" prompts) AND any
@@ -954,7 +1027,7 @@ app.whenReady().then(() => {
     openMeetingInMain(decodeURIComponent(resumeMeeting[1]), /(?:\?|&)discreet=1(?:&|$)/.test(resume))
   } else if (resume) {
     mainWin.loadURL(`${APP_URL}${resume}`)
-    mainWin.show()
+    showMainWindow()
   } else if (launchedAtLogin && mainWin) {
     // If macOS auto-started us at login, stay in the background (tray only).
     mainWin.hide()

@@ -54,6 +54,9 @@ contextBridge.exposeInMainWorld('poyse', {
   // Show the system prompt (once per install); resumePath is remembered so a
   // restart — ours, or macOS's "Quit & Reopen" — comes back into the call.
   requestScreenPermission: (resumePath) => ipcRenderer.invoke('perm:requestScreen', resumePath || ''),
+  // Drop the stale macOS grant (ad-hoc rebuilds pin it to the old binary) and
+  // relaunch, so the permission can be asked fresh. Resolves false if it failed.
+  resetScreenPermission: (resumePath) => ipcRenderer.invoke('perm:resetScreen', resumePath || ''),
   requestMicPermission: () => ipcRenderer.invoke('perm:mic'),
   // Open System Settings on the relevant privacy pane ('screen' | 'microphone').
   openPrivacySettings: (which) => ipcRenderer.invoke('perm:openSettings', which || 'screen'),
@@ -67,6 +70,14 @@ contextBridge.exposeInMainWorld('poyse', {
   // Open a URL in the user's real browser — used for OAuth (calendar/connectors)
   // so the flow isn't trapped in an app window with no way back.
   openExternal: (url) => ipcRenderer.invoke('shell:openExternal', url),
+  // Overlay hotkeys pressed while another app (the call) has focus — main
+  // forwards the action name ('ask' | 'pin' | 'why' | 'dismiss' | 'translate'
+  // | 'hide' | 'prev' | 'next'). Returns an unsubscribe function.
+  onOverlayKey: (cb) => {
+    const handler = (_e, action) => cb(String(action || ''))
+    ipcRenderer.on('poyse:overlay-key', handler)
+    return () => ipcRenderer.removeListener('poyse:overlay-key', handler)
+  },
   // Register a callback for OAuth tokens handed back from the browser via the
   // poyse:// deep link. Replays any token buffered before registration.
   onAuthTokens: (cb) => {
